@@ -47,7 +47,7 @@ const AD_CHEST_COOLDOWN_MS = 60000;
 const AD_CHEST_DAILY_MAX = 15;  // trần rương vàng/ngày VN (vá 2026-11-27 — trước đây KHÔNG có trần ngày, chỉ cooldown 60s nên farm được)
 const AD_GEMS_REWARD = 120;     // KC miễn phí mỗi lượt xem ads — server cấp từ 2026-11-27 (trước đây client tự cộng qua save)
 const AD_GEMS_DAILY_MAX = 10;   // trần lượt nhận KC ads/ngày VN
-const AD_OFFLINE_DAILY_MAX = 3; // trần lượt nhận ×4 thu nhập offline bằng ads/ngày VN (Kien chốt 2026-11-28 — đòn bẩy doanh thu Monetag)
+const AD_OFFLINE_DAILY_MAX = 3; // trần lượt nhận ×4 thu nhập offline bằng ads/ngày VN (Kien chốt 2026-11-28 — đòn bẩy doanh thu quảng cáo)
 const OFFLINE_BOOST_WINDOW_MS = 30 * 60 * 1000; // khoản ×4 offline chỉ dùng được trong 30 phút sau lần tải game đã cấp phần 25%
 const MARKET_CHEST_CAP = 25000; // trần Rương vàng ở CHỢ (vá kinh tế 2026-11-28): 25.000/250 KC = tối đa 100 vàng/KC, THẤP hơn giá đổi 150 vàng/KC nên vòng lặp đổi vàng -> KC -> rương luôn LỖ; rương ADS giữ trần riêng 250.000
 const SAVE_GEMS_DAILY_CAP = 2000; // trần KC/ngày cho phần KC client tự khai qua /api/save KHÔNG có vàng chống lưng (vá 2026-11-28; thừa cho điểm danh 10 + chuỗi 300 + nhiệm vụ vài trăm/ngày)
