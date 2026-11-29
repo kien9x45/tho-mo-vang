@@ -28,6 +28,7 @@ const UPGRADE_COST_GEMS = 2000;     // nâng cấp thợ: phẳng 2.000 KC/cấp
 const EXCHANGE_RATE = 150;          // 150 vàng = 1 kim cương (một chiều vàng -> KC; Kien tăng 125→150 ngày 28/11/2026 để KC khan hơn, ép xem ads)
 const WITHDRAW_RATE = 0.0005;       // 1 vàng = 0,0005 VNĐ
 const WITHDRAW_MIN_GOLD = 4000000;  // tối thiểu 4.000.000 vàng
+const WITHDRAW_WEEKLY_CAP_GOLD = 20000000; // trần rút mỗi người mỗi TUẦN (mốc 00:00 thứ Hai giờ VN) = 10.000đ/tuần — Kien chốt 2026-11-29 để tiền trả thưởng không bao giờ vượt dòng tiền; kèm lịch trả thưởng cố định vào thứ Hai hằng tuần
 const SESSION_SECONDS = 4 * 3600;   // phiên đào 4 giờ
 const OFFLINE_CAP_SECONDS = 6 * 3600; // trần offline 6 giờ (giảm từ 8 giờ — cân bằng lại 2026-11-24)
 const OFFLINE_RATE = 0.25;          // offline = 25% tốc độ thường
@@ -1006,6 +1007,20 @@ function publicWithdrawal(w) {
     processedAt: w.processedAt || null,
   };
 }
+/* Tổng vàng một người đã rút TRONG TUẦN này (từ 00:00 thứ Hai giờ VN,
+ * dùng chung mốc tuần với Đua Top Đảo): tính cả đơn đang chờ + đã trả;
+ * đơn bị TỪ CHỐI không tính (vàng đã hoàn, chủ game từ chối vì lý do
+ * nghiệp vụ chứ không phải người chơi đã nhận tiền). */
+function withdrawUsedThisWeek(playerId, now) {
+  const start = weekMondayOf(now).endsAt - 7 * 86400e3;
+  let used = 0;
+  for (const w of data.withdrawals) {
+    if (w.playerId !== playerId) continue;
+    if (withdrawalStatusOf(w) === 'rejected') continue;
+    if ((w.createdAt || 0) >= start) used += Math.floor(w.gold || 0);
+  }
+  return used;
+}
 
 // Tính vàng offline: chỉ trong thời gian phiên còn hiệu lực, tối đa 6 giờ, 25% tốc độ thường
 function applyOffline(save, now) {
@@ -1452,6 +1467,13 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Số ví MoMo phải là số điện thoại 10 số bắt đầu bằng 0' });
       }
       if (save.gold < gold) return sendJson(res, 400, { error: 'Không đủ vàng để rút' });
+      const weekUsed = withdrawUsedThisWeek(save.playerId, now);
+      const weekLeft = WITHDRAW_WEEKLY_CAP_GOLD - weekUsed;
+      if (gold > weekLeft) {
+        return sendJson(res, 400, { error: weekLeft > 0
+          ? 'Trần rút tuần: mỗi người tối đa ' + fmtGoldVN(WITHDRAW_WEEKLY_CAP_GOLD) + ' vàng/tuần — bạn đã dùng ' + fmtGoldVN(weekUsed) + ' vàng, chỉ còn rút được ' + fmtGoldVN(weekLeft) + ' vàng. Hạn mức mở lại 00:00 thứ Hai, thưởng được trả vào thứ Hai hằng tuần.'
+          : 'Bạn đã rút hết hạn mức ' + fmtGoldVN(WITHDRAW_WEEKLY_CAP_GOLD) + ' vàng của tuần này — hạn mức mở lại 00:00 thứ Hai, thưởng được trả vào thứ Hai hằng tuần nhé.' });
+      }
       save.gold -= gold;
       const wd = {
         id: crypto.randomBytes(6).toString('hex'),
