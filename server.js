@@ -376,7 +376,8 @@ const GARDEN_SEEDS = [
 function gardenSeedOf(id) { return GARDEN_SEEDS.find((s) => s.id === id) || null; }
 function gardenLevelMult(level) { return 1 + 0.5 * (level - 1); } // Lv1 ×1 → Lv5 ×3
 function gardenStateOf(p) {
-  if (!p.garden || typeof p.garden !== 'object') p.garden = { unlocked: GARDEN_FREE_PLOTS, plots: [] };
+  if (!p.garden || typeof p.garden !== 'object') p.garden = { unlocked: GARDEN_FREE_PLOTS, plots: [], week: { key: '', score: 0, at: 0 } };
+  if (!p.garden.week || typeof p.garden.week !== 'object') p.garden.week = { key: '', score: 0, at: 0 };
   if (!Number.isFinite(p.garden.unlocked)) p.garden.unlocked = GARDEN_FREE_PLOTS;
   p.garden.unlocked = Math.max(GARDEN_FREE_PLOTS, Math.min(GARDEN_MAX_PLOTS, Math.floor(p.garden.unlocked)));
   if (!Array.isArray(p.garden.plots)) p.garden.plots = [];
@@ -441,6 +442,7 @@ function gardenAutoProcess(p, now) {
   if (cycles > 0) {
     p.gold = balance;
     p.gems = (p.gems || 0) + gems;
+    gardenRaceAddScore(p, now, gold); // điểm đua vườn: tính theo vàng thực nhận (50%)
   }
   return { gold, gems, cycles, spent };
 }
@@ -469,6 +471,70 @@ function gardenInfoFor(p, now) {
     }),
     seeds: GARDEN_SEEDS.map((s) => ({ id: s.id, name: s.name, growMs: s.growMs, cost: s.cost, gems: s.gems, yieldGold: gardenYieldGold(s, gps, 1) })),
   };
+}
+
+/* ---- ĐUA TOP VƯỜN TUẦN (chủ game chốt 2026-11-30: làm luôn, thưởng KC
+ * là chính) ----
+ * Điểm = TỔNG GIÁ TRỊ VÀNG THU HOẠCH trong tuần (thu tay 100% tính đủ,
+ * thợ vườn thu hộ tính theo số vàng thực nhận 50%). Tuần từ 00:00 thứ Hai
+ * giờ VN — dùng chung weekMondayOf với Đua Top Đảo; chốt lười ở yêu cầu
+ * vườn đầu tiên của tuần mới, thưởng trả thẳng vào số dư Top 10. */
+const GARDEN_RACE_PRIZES = [
+  { gold: 100000, gems: 2000 }, // Top 1
+  { gold: 75000, gems: 1500 },  // Top 2
+  { gold: 50000, gems: 1000 },  // Top 3
+  { gold: 25000, gems: 500 },   // Top 4–10
+];
+function gardenRacePrizeFor(rank) {
+  if (rank < 1 || rank > 10) return null;
+  if (rank <= 3) return GARDEN_RACE_PRIZES[rank - 1];
+  return GARDEN_RACE_PRIZES[3];
+}
+function gardenWeekOf(p, now) { // điểm đua vườn tuần của người chơi (tự lăn sang tuần mới)
+  const g = gardenStateOf(p);
+  const { key } = weekMondayOf(now);
+  if (g.week.key !== key) g.week = { key, score: 0, at: 0 };
+  return g.week;
+}
+function gardenRaceAddScore(p, now, amount) {
+  if (!(amount > 0)) return;
+  const w = gardenWeekOf(p, now);
+  w.score += Math.floor(amount);
+  w.at = now;
+}
+function gardenRaceRowsFor(weekKey) { // bảng điểm 1 tuần từ dữ liệu thô đã lưu (không lăn tuần của ai)
+  const rows = [];
+  for (const p of Object.values(data.players)) {
+    const w = p && p.garden && typeof p.garden === 'object' ? p.garden.week : null;
+    if (!w || w.key !== weekKey || !(Number(w.score) > 0)) continue;
+    rows.push({ playerId: p.playerId, name: playerDisplayName(p), score: Math.floor(w.score), at: Number(w.at) || 0 });
+  }
+  rows.sort((a, b) => (b.score - a.score) || (a.at - b.at));
+  return rows;
+}
+async function settleGardenRaceIfNeeded(now) {
+  const { key: currentKey } = weekMondayOf(now);
+  if (!data.gardenRace || typeof data.gardenRace !== 'object') {
+    data.gardenRace = { weekKey: currentKey, last: null };
+    return;
+  }
+  if (data.gardenRace.weekKey === currentKey) return;
+  const settledKey = data.gardenRace.weekKey;
+  const winners = [];
+  gardenRaceRowsFor(settledKey).forEach((r, i) => {
+    const rank = i + 1;
+    const prize = gardenRacePrizeFor(rank);
+    if (!prize) return;
+    const p = data.players[r.playerId];
+    if (p) {
+      p.gold = (p.gold || 0) + prize.gold;
+      p.gems = (p.gems || 0) + prize.gems;
+      p._clientGold = p.gold; p._clientGems = p.gems; // đồng bộ delta cho client của người thắng
+    }
+    winners.push({ rank, name: r.name, score: r.score, gold: prize.gold, gems: prize.gems });
+  });
+  data.gardenRace = { weekKey: currentKey, last: { weekKey: settledKey, winners } };
+  await persistNow();
 }
 
 /* ---- ĐUA TOP ĐẢO TUẦN ----
@@ -2760,6 +2826,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
       }
       const me = getOrCreatePlayer(playerId, now);
+      await settleGardenRaceIfNeeded(now); // chốt sổ đua vườn tuần cũ nếu vừa sang tuần mới
       const auto = gardenAutoProcess(me, now);
       if (auto.cycles > 0) {
         me._clientGold = me.gold; me._clientGems = me.gems;
@@ -2832,6 +2899,7 @@ const server = http.createServer(async (req, res) => {
       const rewardGems = seed.gems;
       me.gold += rewardGold;
       me.gems += rewardGems;
+      gardenRaceAddScore(me, now, rewardGold); // điểm đua vườn tuần
       pl.seedId = null;
       pl.plantedAt = 0;
       me._clientGold = me.gold; me._clientGems = me.gems;
@@ -2871,6 +2939,7 @@ const server = http.createServer(async (req, res) => {
       if (count === 0) return sendJson(res, 400, { error: 'Chưa có ô nào chín để thu hoạch' });
       me.gold += rewardGold;
       me.gems += rewardGems;
+      gardenRaceAddScore(me, now, rewardGold); // điểm đua vườn tuần
       me._clientGold = me.gold; me._clientGems = me.gems;
       me._lastSync = now; me.lastSeen = now;
       await persistNow();
@@ -2964,6 +3033,36 @@ const server = http.createServer(async (req, res) => {
       me._lastSync = now; me.lastSeen = now;
       await persistNow();
       return sendJson(res, 200, { ok: true, cost, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
+    }
+
+    /* ---- GET /api/garden/race?playerId= ----
+     * Bảng Đua Top Vườn tuần này: điểm = tổng giá trị vàng thu hoạch trong
+     * tuần (từ 00:00 thứ Hai giờ VN), Top 10 + hạng của mình + quán quân
+     * tuần trước. Lần gọi đầu tiên của tuần mới chốt sổ và trả thưởng
+     * tuần cũ trước (settleGardenRaceIfNeeded). */
+    if (req.method === 'GET' && url.pathname === '/api/garden/race') {
+      const playerId = String(url.searchParams.get('playerId') || '');
+      if (!playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + clientIp(req), 60, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      await settleGardenRaceIfNeeded(now);
+      const { key, endsAt } = weekMondayOf(now);
+      const rows = gardenRaceRowsFor(key);
+      const pub = (r, i) => ({ rank: i + 1, name: r.name, score: r.score, me: r.playerId === playerId });
+      const myIdx = rows.findIndex((r) => r.playerId === playerId);
+      return sendJson(res, 200, {
+        weekKey: key,
+        endsAt,
+        prizes: [1, 2, 3, 4].map((r) => ({ rank: r, gold: gardenRacePrizeFor(r).gold, gems: gardenRacePrizeFor(r).gems })),
+        top: rows.slice(0, 10).map(pub),
+        own: myIdx >= 0 ? pub(rows[myIdx], myIdx) : null,
+        total: rows.length,
+        lastWeek: data.gardenRace && data.gardenRace.last ? data.gardenRace.last : null,
+      });
     }
 
     /* ---- GET /api/island/race?playerId= ----
