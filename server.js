@@ -3330,9 +3330,14 @@ const server = http.createServer(async (req, res) => {
           // ngay. File text được gzip (main.js ~1MB -> ~280KB).
           const hashedAsset = /-[a-z0-9]{6,}$/i.test(baseName.slice(0, baseName.length - ext.length))
             && ['.webp', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.woff', '.woff2'].includes(ext);
+          // JS/CSS có mã phiên bản ?v=<hash nội dung> trong URL (build.mjs gắn
+          // vào index.html) cũng bất biến như asset có hash: nội dung đổi thì
+          // URL đổi. Cache 1 năm immutable để mở lại game không tốn lượt hỏi
+          // kiểm tra qua funnel (~1,2s/lượt). Thiếu ?v= thì giữ no-cache.
+          const versioned = (ext === '.js' || ext === '.css') && !!url.searchParams.get('v');
           const headers = {
             'Content-Type': type,
-            'Cache-Control': hashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+            'Cache-Control': (hashedAsset || versioned) ? 'public, max-age=31536000, immutable' : 'no-cache',
             'ETag': etag,
           };
           let body = buf;
