@@ -48,6 +48,9 @@ const AD_CHEST_COOLDOWN_MS = 60000;
 const AD_CHEST_DAILY_MAX = 15;  // trần rương vàng/ngày VN (vá 2026-11-27 — trước đây KHÔNG có trần ngày, chỉ cooldown 60s nên farm được)
 const AD_GEMS_REWARD = 120;     // KC miễn phí mỗi lượt xem ads — server cấp từ 2026-11-27 (trước đây client tự cộng qua save)
 const AD_GEMS_DAILY_MAX = 10;   // trần lượt nhận KC ads/ngày VN
+const AD_TICKET_DAILY_MAX = 3;  // vé đột kích ads: +1 lượt đánh hôm nay/lượt xem, trần/ngày VN (1.6.25 — thưởng không rút thành tiền được)
+const AD_SHIELD_DAILY_MAX = 2;  // khiên ads: +2 giờ khiên/lượt xem, trần/ngày VN (1.6.25)
+const AD_SHIELD_MS = 2 * 3600e3;
 const AD_OFFLINE_DAILY_MAX = 3; // trần lượt nhận ×4 thu nhập offline bằng ads/ngày VN (Kien chốt 2026-11-28 — đòn bẩy doanh thu quảng cáo)
 const OFFLINE_BOOST_WINDOW_MS = 30 * 60 * 1000; // khoản ×4 offline chỉ dùng được trong 30 phút sau lần tải game đã cấp phần 25%
 const MARKET_CHEST_CAP = 25000; // trần Rương vàng ở CHỢ (vá kinh tế 2026-11-28): 25.000/250 KC = tối đa 100 vàng/KC, THẤP hơn giá đổi 150 vàng/KC nên vòng lặp đổi vàng -> KC -> rương luôn LỖ; rương ADS giữ trần riêng 250.000
@@ -86,9 +89,13 @@ function adDailyOf(p, now) {
   if (p.adChestDay !== today) { p.adChestDay = today; p.adChestCount = 0; }
   if (p.adGemsDay !== today) { p.adGemsDay = today; p.adGemsCount = 0; }
   if (p.adOfflineDay !== today) { p.adOfflineDay = today; p.adOfflineCount = 0; }
+  if (p.adTicketDay !== today) { p.adTicketDay = today; p.adTicketCount = 0; }
+  if (p.adShieldDay !== today) { p.adShieldDay = today; p.adShieldCount = 0; }
   if (!Number.isFinite(p.adChestCount)) p.adChestCount = 0;
   if (!Number.isFinite(p.adGemsCount)) p.adGemsCount = 0;
   if (!Number.isFinite(p.adOfflineCount)) p.adOfflineCount = 0;
+  if (!Number.isFinite(p.adTicketCount)) p.adTicketCount = 0;
+  if (!Number.isFinite(p.adShieldCount)) p.adShieldCount = 0;
   return p;
 }
 /* Bộ đếm KC client tự khai qua /api/save theo NGÀY VN (vá kinh tế
@@ -140,6 +147,9 @@ function raidInfoFor(p, now) {
     attacksMax: RAID_DAILY_MAX + (r.bonus || 0),
     shieldUntil: r.shieldUntil || 0,
     shieldActive: (r.shieldUntil || 0) > now,
+    // Lượt ads miễn phí còn lại hôm nay (chỉ đọc — bộ đếm thật nằm ở adDailyOf):
+    adTicketLeft: Math.max(0, AD_TICKET_DAILY_MAX - (p.adTicketDay === vnDateOf(now) ? (p.adTicketCount || 0) : 0)),
+    adShieldLeft: Math.max(0, AD_SHIELD_DAILY_MAX - (p.adShieldDay === vnDateOf(now) ? (p.adShieldCount || 0) : 0)),
     log: publicRaidLog(p, now),
     stats: { ...r.stats }, // thành tích PvP trọn đời (cho bảng Chỉ số nhân vật)
   };
@@ -841,6 +851,8 @@ function newSave(playerId, now) {
     lastAdChestAt: 0,         // mốc mở rương vàng ads gần nhất (ms) — cooldown phía server, client không khai được
     adChestDay: '', adChestCount: 0, // rương vàng ads: ngày VN + số rương đã mở hôm nay (trần AD_CHEST_DAILY_MAX) — server là nguồn sự thật
     adGemsDay: '', adGemsCount: 0,   // KC ads: ngày VN + số lượt đã nhận hôm nay (trần AD_GEMS_DAILY_MAX) — server là nguồn sự thật
+    adTicketDay: '', adTicketCount: 0, // vé đột kích ads: ngày VN + số lượt đã nhận hôm nay (trần AD_TICKET_DAILY_MAX) — server là nguồn sự thật
+    adShieldDay: '', adShieldCount: 0, // khiên ads: ngày VN + số lượt đã nhận hôm nay (trần AD_SHIELD_DAILY_MAX) — server là nguồn sự thật
     gemsDay: '', gemsClaimed: 0,     // KC client tự khai qua save hôm nay (trần SAVE_GEMS_DAILY_CAP cho phần không có vàng chống lưng) — vá 2026-11-28
     refInstantPaid: false,           // thưởng NGAY cho người mời đã trả nhờ player này chưa (chỉ có nghĩa khi referredBy khác null; bản ghi cũ không có field này -> undefined, KHÔNG trả bù) — vá 2026-11-28
     adjustments: [],                 // lịch sử owner TRỪ vàng/KC (thu hồi phần bất minh) — xem POST /api/players/adjust
@@ -1834,6 +1846,63 @@ const server = http.createServer(async (req, res) => {
       me._lastSync = now; me.lastSeen = now;
       await persist();
       return sendJson(res, 200, { save: me, reward: { gems: AD_GEMS_REWARD }, gemsLeft: AD_GEMS_DAILY_MAX - me.adGemsCount });
+    }
+
+    /* ---- POST /api/ad-raid-ticket {playerId} ----
+     * Vé đột kích miễn phí xem ads (1.6.25, Kien chốt 30/11 sau khi thấy số
+     * AdsGram): client gọi sau khi AdsGram xác nhận xem hết; server cộng
+     * thẳng +1 lượt đánh hôm nay (raid.bonus — cùng cơ chế vé ở chợ và ô
+     * vòng quay), trần AD_TICKET_DAILY_MAX lượt/ngày VN. Thưởng là lượt
+     * đánh chứ không phải vàng/KC nên không đẻ nợ rút tiền. */
+    if (req.method === 'POST' && url.pathname === '/api/ad-raid-ticket') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('adticket:' + playerId, 10, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const me = getOrCreatePlayer(playerId, now);
+      adDailyOf(me, now);
+      if (me.adTicketCount >= AD_TICKET_DAILY_MAX) {
+        return sendJson(res, 429, { error: `Hôm nay bạn đã nhận đủ ${AD_TICKET_DAILY_MAX} vé đột kích miễn phí rồi — mai quay lại nhé`, ticketLeft: 0 });
+      }
+      const r = raidStateOf(me, now);
+      r.bonus = (r.bonus || 0) + 1;
+      me.adTicketCount++;
+      me._lastSync = now; me.lastSeen = now;
+      await persist();
+      return sendJson(res, 200, { save: me, reward: { raidBonus: 1 }, ticketLeft: AD_TICKET_DAILY_MAX - me.adTicketCount, raid: raidInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/ad-shield {playerId} ----
+     * Khiên miễn phí xem ads (1.6.25): client gọi sau khi AdsGram xác nhận
+     * xem hết; server cộng +2 giờ khiên (cộng dồn từ mốc hiện tại như khiên
+     * ở chợ), trần AD_SHIELD_DAILY_MAX lượt/ngày VN. Khiên là vật phẩm bảo
+     * vệ, không quy ra tiền rút được. */
+    if (req.method === 'POST' && url.pathname === '/api/ad-shield') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('adshield:' + playerId, 10, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const me = getOrCreatePlayer(playerId, now);
+      adDailyOf(me, now);
+      if (me.adShieldCount >= AD_SHIELD_DAILY_MAX) {
+        return sendJson(res, 429, { error: `Hôm nay bạn đã nhận đủ ${AD_SHIELD_DAILY_MAX} lượt khiên miễn phí rồi — mai quay lại nhé`, shieldLeft: 0 });
+      }
+      const r = raidStateOf(me, now);
+      r.shieldUntil = Math.max(now, r.shieldUntil || 0) + AD_SHIELD_MS;
+      me.adShieldCount++;
+      me._lastSync = now; me.lastSeen = now;
+      await persist();
+      return sendJson(res, 200, { save: me, reward: { shieldMs: AD_SHIELD_MS }, shieldLeft: AD_SHIELD_DAILY_MAX - me.adShieldCount, raid: raidInfoFor(me, now) });
     }
 
     /* ---- POST /api/ad-offline {playerId} ----
