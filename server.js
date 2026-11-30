@@ -349,6 +349,128 @@ function islandInfoFor(p, now) {
 }
 function fmtGoldVN(n) { return String(Math.floor(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.'); }
 
+/* ---- VƯỜN KHOÁNG (mini game trồng khoáng sản — chủ game chốt mẫu A
+ * 'Vườn tinh thể' 2026-11-30, cơ chế theo kiểu Idle Farming Empire:
+ * lưới ô đất, hạt mở dần theo độ giá trị, NÂNG CẤP từng ô tăng sản lượng,
+ * THUÊ THỢ VƯỜN tự thu hoạch + gieo lại) ----
+ * Khoáng lớn theo THỜI GIAN THẬT phía server (plantedAt); thu hoạch nhận
+ * vàng (+KC ở hạt Kim Cương). Sản lượng = (nền cố định + gps × giây có
+ * TRẦN theo hạt) × hệ số cấp ô. Hạt tốn vàng trước nên vòng gieo-thu luôn
+ * có chi phí; thợ vườn thu hộ chỉ được 50% sản lượng và chỉ xử lý tối đa
+ * 6 giờ tích lũy mỗi lần vào vườn (như trần offline của game chính).
+ * Thu hoạch KHÔNG tính vào totalEarned (như thưởng đảo) để khỏi farm cấp. */
+const GARDEN_FREE_PLOTS = 6;
+const GARDEN_MAX_PLOTS = 12;
+const GARDEN_UNLOCK_COSTS = [50000, 150000, 400000, 1000000, 2500000, 6000000]; // ô thứ 7..12
+const GARDEN_PLOT_MAX_LEVEL = 5;
+const GARDEN_UPGRADE_COSTS = [20000, 80000, 250000, 800000]; // lên cấp 2..5
+const GARDEN_KEEPER_COST = 50000; // thuê thợ vườn cho 1 ô (một lần, vĩnh viễn)
+const GARDEN_AUTO_YIELD_MULT = 0.5; // thợ vườn thu hộ: nhận 50% sản lượng
+const GARDEN_AUTO_WINDOW_MS = 6 * 3600e3; // mỗi lần vào vườn, thợ vườn chỉ dọn tối đa 6h tích lũy
+const GARDEN_SEEDS = [
+  { id: 'dong', name: 'Hạt Đồng', growMs: 15 * 60e3, cost: 1000, baseGold: 2500, gpsSecs: 60, gpsCap: 30000, gems: 0 },
+  { id: 'bac', name: 'Hạt Bạc', growMs: 3600e3, cost: 5000, baseGold: 12000, gpsSecs: 240, gpsCap: 120000, gems: 0 },
+  { id: 'vang', name: 'Hạt Vàng', growMs: 6 * 3600e3, cost: 30000, baseGold: 70000, gpsSecs: 1200, gpsCap: 600000, gems: 0 },
+  { id: 'kimcuong', name: 'Hạt Kim Cương', growMs: 24 * 3600e3, cost: 150000, baseGold: 350000, gpsSecs: 4000, gpsCap: 1500000, gems: 80 },
+];
+function gardenSeedOf(id) { return GARDEN_SEEDS.find((s) => s.id === id) || null; }
+function gardenLevelMult(level) { return 1 + 0.5 * (level - 1); } // Lv1 ×1 → Lv5 ×3
+function gardenStateOf(p) {
+  if (!p.garden || typeof p.garden !== 'object') p.garden = { unlocked: GARDEN_FREE_PLOTS, plots: [] };
+  if (!Number.isFinite(p.garden.unlocked)) p.garden.unlocked = GARDEN_FREE_PLOTS;
+  p.garden.unlocked = Math.max(GARDEN_FREE_PLOTS, Math.min(GARDEN_MAX_PLOTS, Math.floor(p.garden.unlocked)));
+  if (!Array.isArray(p.garden.plots)) p.garden.plots = [];
+  const plots = [];
+  for (let i = 0; i < GARDEN_MAX_PLOTS; i++) {
+    const raw = p.garden.plots[i];
+    const pl = { seedId: null, plantedAt: 0, level: 1, auto: false };
+    if (raw && typeof raw === 'object') {
+      if (gardenSeedOf(raw.seedId) && Number.isFinite(raw.plantedAt) && raw.plantedAt > 0) {
+        pl.seedId = raw.seedId;
+        pl.plantedAt = Math.floor(raw.plantedAt);
+      }
+      if (Number.isFinite(raw.level)) pl.level = Math.max(1, Math.min(GARDEN_PLOT_MAX_LEVEL, Math.floor(raw.level)));
+      pl.auto = raw.auto === true;
+    }
+    plots.push(pl);
+  }
+  p.garden.plots = plots;
+  return p.garden;
+}
+function gardenYieldGold(seed, gps, level) {
+  const base = seed.baseGold + Math.min(seed.gpsCap, Math.floor(gps * seed.gpsSecs));
+  return Math.floor(base * gardenLevelMult(level));
+}
+/* Thợ vườn tự thu + gieo lại cho các ô có auto: chạy lười khi người chơi
+ * gọi API vườn. Mỗi ô: thu các vụ đã chín trong cửa sổ 6h tính từ vụ chín
+ * đầu tiên của lần này, trừ tiền hạt để gieo lại nối tiếp (plantedAt =
+ * readyAt của vụ trước, không mất thời gian chờ). Hết tiền hạt hoặc quá
+ * cửa sổ thì dừng, phần chín còn lại để người chơi tự thu tay (100%). */
+function gardenAutoProcess(p, now) {
+  const g = gardenStateOf(p);
+  const gps = totalGpsOf(p);
+  let balance = p.gold || 0;
+  let gold = 0, gems = 0, cycles = 0, spent = 0;
+  for (let i = 0; i < g.unlocked; i++) {
+    const pl = g.plots[i];
+    if (!pl.auto || !pl.seedId) continue;
+    const seed = gardenSeedOf(pl.seedId);
+    let readyAt = pl.plantedAt + seed.growMs;
+    if (readyAt > now) continue;
+    const windowEnd = Math.min(now, readyAt + GARDEN_AUTO_WINDOW_MS);
+    let guard = 0;
+    while (readyAt <= windowEnd && guard++ < 100) {
+      const yGold = Math.floor(gardenYieldGold(seed, gps, pl.level) * GARDEN_AUTO_YIELD_MULT);
+      const yGems = Math.floor(seed.gems * GARDEN_AUTO_YIELD_MULT);
+      balance += yGold;
+      gold += yGold;
+      gems += yGems;
+      cycles++;
+      if (balance >= seed.cost) {
+        balance -= seed.cost;
+        spent += seed.cost;
+        pl.plantedAt = readyAt;
+        readyAt = pl.plantedAt + seed.growMs;
+      } else {
+        pl.seedId = null;
+        pl.plantedAt = 0;
+        break;
+      }
+    }
+  }
+  if (cycles > 0) {
+    p.gold = balance;
+    p.gems = (p.gems || 0) + gems;
+  }
+  return { gold, gems, cycles, spent };
+}
+function gardenInfoFor(p, now) {
+  const g = gardenStateOf(p);
+  const gps = totalGpsOf(p);
+  return {
+    unlocked: g.unlocked,
+    maxPlots: GARDEN_MAX_PLOTS,
+    maxLevel: GARDEN_PLOT_MAX_LEVEL,
+    keeperCost: GARDEN_KEEPER_COST,
+    unlockCost: g.unlocked < GARDEN_MAX_PLOTS ? GARDEN_UNLOCK_COSTS[g.unlocked - GARDEN_FREE_PLOTS] : null,
+    serverNow: now,
+    plots: g.plots.map((pl) => {
+      const seed = pl.seedId ? gardenSeedOf(pl.seedId) : null;
+      return {
+        seedId: pl.seedId,
+        plantedAt: pl.seedId ? pl.plantedAt : 0,
+        readyAt: seed ? pl.plantedAt + seed.growMs : 0,
+        level: pl.level,
+        auto: pl.auto,
+        upgradeCost: pl.level < GARDEN_PLOT_MAX_LEVEL ? GARDEN_UPGRADE_COSTS[pl.level - 1] : null,
+        yieldGold: seed ? gardenYieldGold(seed, gps, pl.level) : 0,
+        yieldGems: seed ? seed.gems : 0,
+      };
+    }),
+    seeds: GARDEN_SEEDS.map((s) => ({ id: s.id, name: s.name, growMs: s.growMs, cost: s.cost, gems: s.gems, yieldGold: gardenYieldGold(s, gps, 1) })),
+  };
+}
+
 /* ---- ĐUA TOP ĐẢO TUẦN ----
  * Điểm đua = số cấp công trình xây TRONG tuần (tuần tính từ 00:00 thứ Hai
  * giờ VN) — cá voi nằm ì ở đảo cao vẫn thua người chăm xây tuần này. Sang
@@ -2622,6 +2744,226 @@ const server = http.createServer(async (req, res) => {
         gold: me.gold, gems: me.gems,
         island: islandInfoFor(me, now),
       });
+    }
+
+    /* ---- GET /api/garden/info?playerId= ----
+     * Trạng thái Vườn Khoáng; thợ vườn (ô có auto) được xử lý lười tại đây:
+     * thu các vụ đã chín trong cửa sổ 6h + gieo lại bằng vàng của người
+     * chơi, kết quả trả kèm ở autoCollected để client báo cho người chơi. */
+    if (req.method === 'GET' && url.pathname === '/api/garden/info') {
+      const playerId = String(url.searchParams.get('playerId') || '');
+      if (!playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + clientIp(req), 60, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const me = getOrCreatePlayer(playerId, now);
+      const auto = gardenAutoProcess(me, now);
+      if (auto.cycles > 0) {
+        me._clientGold = me.gold; me._clientGems = me.gems;
+        me._lastSync = now; me.lastSeen = now;
+        await persistNow();
+      }
+      return sendJson(res, 200, { ...gardenInfoFor(me, now), autoCollected: auto, gold: me.gold, gems: me.gems });
+    }
+
+    /* ---- POST /api/garden/plant {playerId, plot, seedId} ----
+     * Gieo 1 hạt vào ô trống đã mở: server giữ giá hạt + thời gian lớn,
+     * trừ vàng thật ngay khi gieo. */
+    if (req.method === 'POST' && url.pathname === '/api/garden/plant') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const plot = Math.floor(Number(body.plot));
+      const seed = gardenSeedOf(String(body.seedId || ''));
+      if (!(plot >= 0 && plot < GARDEN_MAX_PLOTS)) return sendJson(res, 400, { error: 'Ô đất không hợp lệ' });
+      if (!seed) return sendJson(res, 400, { error: 'Loại hạt không hợp lệ' });
+      const me = getOrCreatePlayer(playerId, now);
+      const auto = gardenAutoProcess(me, now);
+      if (auto.cycles > 0) { me._clientGold = me.gold; me._clientGems = me.gems; }
+      const g = gardenStateOf(me);
+      if (plot >= g.unlocked) return sendJson(res, 400, { error: 'Ô này chưa mở — mở ô trước đã' });
+      const pl = g.plots[plot];
+      if (pl.seedId) return sendJson(res, 400, { error: 'Ô này đang có khoáng đang lớn rồi' });
+      if ((me.gold || 0) < seed.cost) {
+        return sendJson(res, 400, { error: `Chưa đủ vàng — ${seed.name} cần ${fmtGoldVN(seed.cost)} vàng` });
+      }
+      me.gold -= seed.cost;
+      pl.seedId = seed.id;
+      pl.plantedAt = now;
+      me._clientGold = me.gold; me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { ok: true, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/garden/harvest {playerId, plot} ----
+     * Thu hoạch 1 ô đã chín (server kiểm tra readyAt thật): nhận 100%
+     * sản lượng theo cấp ô. */
+    if (req.method === 'POST' && url.pathname === '/api/garden/harvest') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const plot = Math.floor(Number(body.plot));
+      if (!(plot >= 0 && plot < GARDEN_MAX_PLOTS)) return sendJson(res, 400, { error: 'Ô đất không hợp lệ' });
+      const me = getOrCreatePlayer(playerId, now);
+      const g = gardenStateOf(me);
+      const pl = g.plots[plot];
+      if (!pl.seedId) return sendJson(res, 400, { error: 'Ô này đang trống' });
+      const seed = gardenSeedOf(pl.seedId);
+      if (now < pl.plantedAt + seed.growMs) {
+        return sendJson(res, 400, { error: 'Khoáng chưa chín — chờ thêm chút nữa nhé' });
+      }
+      const rewardGold = gardenYieldGold(seed, totalGpsOf(me), pl.level);
+      const rewardGems = seed.gems;
+      me.gold += rewardGold;
+      me.gems += rewardGems;
+      pl.seedId = null;
+      pl.plantedAt = 0;
+      me._clientGold = me.gold; me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { ok: true, rewardGold, rewardGems, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/garden/harvest-all {playerId} ----
+     * Thu tay TẤT CẢ ô đã chín (100% sản lượng), kể cả ô có thợ vườn mà
+     * thợ chưa dọn tới (ngoài cửa sổ 6h). */
+    if (req.method === 'POST' && url.pathname === '/api/garden/harvest-all') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const me = getOrCreatePlayer(playerId, now);
+      const g = gardenStateOf(me);
+      const gps = totalGpsOf(me);
+      let rewardGold = 0, rewardGems = 0, count = 0;
+      for (let i = 0; i < g.unlocked; i++) {
+        const pl = g.plots[i];
+        if (!pl.seedId) continue;
+        const seed = gardenSeedOf(pl.seedId);
+        if (now < pl.plantedAt + seed.growMs) continue;
+        rewardGold += gardenYieldGold(seed, gps, pl.level);
+        rewardGems += seed.gems;
+        count++;
+        pl.seedId = null;
+        pl.plantedAt = 0;
+      }
+      if (count === 0) return sendJson(res, 400, { error: 'Chưa có ô nào chín để thu hoạch' });
+      me.gold += rewardGold;
+      me.gems += rewardGems;
+      me._clientGold = me.gold; me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { ok: true, rewardGold, rewardGems, count, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/garden/upgrade {playerId, plot} ----
+     * Nâng cấp 1 ô (+1 cấp, tối đa cấp 5): sản lượng của ô ×(1 + 0,5/cấp). */
+    if (req.method === 'POST' && url.pathname === '/api/garden/upgrade') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const plot = Math.floor(Number(body.plot));
+      if (!(plot >= 0 && plot < GARDEN_MAX_PLOTS)) return sendJson(res, 400, { error: 'Ô đất không hợp lệ' });
+      const me = getOrCreatePlayer(playerId, now);
+      const g = gardenStateOf(me);
+      if (plot >= g.unlocked) return sendJson(res, 400, { error: 'Ô này chưa mở — mở ô trước đã' });
+      const pl = g.plots[plot];
+      if (pl.level >= GARDEN_PLOT_MAX_LEVEL) return sendJson(res, 400, { error: 'Ô này đã đạt cấp tối đa rồi' });
+      const cost = GARDEN_UPGRADE_COSTS[pl.level - 1];
+      if ((me.gold || 0) < cost) {
+        return sendJson(res, 400, { error: `Chưa đủ vàng — nâng ô lên cấp ${pl.level + 1} cần ${fmtGoldVN(cost)} vàng` });
+      }
+      me.gold -= cost;
+      pl.level += 1;
+      me._clientGold = me.gold; me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { ok: true, cost, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/garden/keeper {playerId, plot} ----
+     * Thuê thợ vườn cho 1 ô (một lần, vĩnh viễn): thợ tự thu khi chín và
+     * gieo lại cùng loại hạt nếu đủ tiền hạt — sản lượng thợ thu = 50%. */
+    if (req.method === 'POST' && url.pathname === '/api/garden/keeper') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const plot = Math.floor(Number(body.plot));
+      if (!(plot >= 0 && plot < GARDEN_MAX_PLOTS)) return sendJson(res, 400, { error: 'Ô đất không hợp lệ' });
+      const me = getOrCreatePlayer(playerId, now);
+      const g = gardenStateOf(me);
+      if (plot >= g.unlocked) return sendJson(res, 400, { error: 'Ô này chưa mở — mở ô trước đã' });
+      const pl = g.plots[plot];
+      if (pl.auto) return sendJson(res, 400, { error: 'Ô này đã có thợ vườn rồi' });
+      if ((me.gold || 0) < GARDEN_KEEPER_COST) {
+        return sendJson(res, 400, { error: `Chưa đủ vàng — thuê thợ vườn cần ${fmtGoldVN(GARDEN_KEEPER_COST)} vàng` });
+      }
+      me.gold -= GARDEN_KEEPER_COST;
+      pl.auto = true;
+      me._clientGold = me.gold; me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { ok: true, cost: GARDEN_KEEPER_COST, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/garden/unlock {playerId} ----
+     * Mở ô đất tiếp theo (giá server giữ, tăng dần theo số ô). */
+    if (req.method === 'POST' && url.pathname === '/api/garden/unlock') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const me = getOrCreatePlayer(playerId, now);
+      const g = gardenStateOf(me);
+      if (g.unlocked >= GARDEN_MAX_PLOTS) return sendJson(res, 400, { error: 'Bạn đã mở hết các ô đất rồi' });
+      const cost = GARDEN_UNLOCK_COSTS[g.unlocked - GARDEN_FREE_PLOTS];
+      if ((me.gold || 0) < cost) {
+        return sendJson(res, 400, { error: `Chưa đủ vàng — mở ô mới cần ${fmtGoldVN(cost)} vàng` });
+      }
+      me.gold -= cost;
+      g.unlocked += 1;
+      me._clientGold = me.gold; me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { ok: true, cost, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
     }
 
     /* ---- GET /api/island/race?playerId= ----
