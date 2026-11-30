@@ -43,7 +43,7 @@ const CHANNEL_REWARD = { gold: 10000, gems: 200 }; // thưởng nhiệm vụ tha
  * để gọi thẳng endpoint cũng không farm được. ---- */
 const AD_CHEST_SECONDS = 300;
 const AD_CHEST_MIN = 5000;
-const AD_CHEST_CAP = 250000;
+const AD_CHEST_CAP = 50000; // hạ từ 250.000 ngày 30/11/2026 (Kien chốt): 1 lượt ads chỉ thu ~15đ mà trần cũ đẻ tới 125đ nợ rút ở người chơi mạnh
 const AD_CHEST_COOLDOWN_MS = 60000;
 const AD_CHEST_DAILY_MAX = 15;  // trần rương vàng/ngày VN (vá 2026-11-27 — trước đây KHÔNG có trần ngày, chỉ cooldown 60s nên farm được)
 const AD_GEMS_REWARD = 120;     // KC miễn phí mỗi lượt xem ads — server cấp từ 2026-11-27 (trước đây client tự cộng qua save)
