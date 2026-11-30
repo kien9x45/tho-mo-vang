@@ -51,6 +51,8 @@ const AD_GEMS_DAILY_MAX = 10;   // trần lượt nhận KC ads/ngày VN
 const AD_TICKET_DAILY_MAX = 3;  // vé đột kích ads: +1 lượt đánh hôm nay/lượt xem, trần/ngày VN (1.6.25 — thưởng không rút thành tiền được)
 const AD_SHIELD_DAILY_MAX = 2;  // khiên ads: +2 giờ khiên/lượt xem, trần/ngày VN (1.6.25)
 const AD_SHIELD_MS = 2 * 3600e3;
+const AD_TASK_REWARD_GEMS = 150; // KC thưởng mỗi nhiệm vụ AdsGram hoàn thành (1.6.26) — KC không rút thành tiền được
+const AD_TASK_DAILY_MAX = 5;     // trần nhiệm vụ ads/ngày VN
 const AD_OFFLINE_DAILY_MAX = 3; // trần lượt nhận ×4 thu nhập offline bằng ads/ngày VN (Kien chốt 2026-11-28 — đòn bẩy doanh thu quảng cáo)
 const OFFLINE_BOOST_WINDOW_MS = 30 * 60 * 1000; // khoản ×4 offline chỉ dùng được trong 30 phút sau lần tải game đã cấp phần 25%
 const MARKET_CHEST_CAP = 25000; // trần Rương vàng ở CHỢ (vá kinh tế 2026-11-28): 25.000/250 KC = tối đa 100 vàng/KC, THẤP hơn giá đổi 150 vàng/KC nên vòng lặp đổi vàng -> KC -> rương luôn LỖ; rương ADS giữ trần riêng 250.000
@@ -91,11 +93,13 @@ function adDailyOf(p, now) {
   if (p.adOfflineDay !== today) { p.adOfflineDay = today; p.adOfflineCount = 0; }
   if (p.adTicketDay !== today) { p.adTicketDay = today; p.adTicketCount = 0; }
   if (p.adShieldDay !== today) { p.adShieldDay = today; p.adShieldCount = 0; }
+  if (p.adTaskDay !== today) { p.adTaskDay = today; p.adTaskCount = 0; }
   if (!Number.isFinite(p.adChestCount)) p.adChestCount = 0;
   if (!Number.isFinite(p.adGemsCount)) p.adGemsCount = 0;
   if (!Number.isFinite(p.adOfflineCount)) p.adOfflineCount = 0;
   if (!Number.isFinite(p.adTicketCount)) p.adTicketCount = 0;
   if (!Number.isFinite(p.adShieldCount)) p.adShieldCount = 0;
+  if (!Number.isFinite(p.adTaskCount)) p.adTaskCount = 0;
   return p;
 }
 /* Bộ đếm KC client tự khai qua /api/save theo NGÀY VN (vá kinh tế
@@ -853,6 +857,7 @@ function newSave(playerId, now) {
     adGemsDay: '', adGemsCount: 0,   // KC ads: ngày VN + số lượt đã nhận hôm nay (trần AD_GEMS_DAILY_MAX) — server là nguồn sự thật
     adTicketDay: '', adTicketCount: 0, // vé đột kích ads: ngày VN + số lượt đã nhận hôm nay (trần AD_TICKET_DAILY_MAX) — server là nguồn sự thật
     adShieldDay: '', adShieldCount: 0, // khiên ads: ngày VN + số lượt đã nhận hôm nay (trần AD_SHIELD_DAILY_MAX) — server là nguồn sự thật
+    adTaskDay: '', adTaskCount: 0, // nhiệm vụ AdsGram: ngày VN + số nhiệm vụ đã nhận thưởng hôm nay (trần AD_TASK_DAILY_MAX) — server là nguồn sự thật
     gemsDay: '', gemsClaimed: 0,     // KC client tự khai qua save hôm nay (trần SAVE_GEMS_DAILY_CAP cho phần không có vàng chống lưng) — vá 2026-11-28
     refInstantPaid: false,           // thưởng NGAY cho người mời đã trả nhờ player này chưa (chỉ có nghĩa khi referredBy khác null; bản ghi cũ không có field này -> undefined, KHÔNG trả bù) — vá 2026-11-28
     adjustments: [],                 // lịch sử owner TRỪ vàng/KC (thu hồi phần bất minh) — xem POST /api/players/adjust
@@ -1903,6 +1908,36 @@ const server = http.createServer(async (req, res) => {
       me._lastSync = now; me.lastSeen = now;
       await persist();
       return sendJson(res, 200, { save: me, reward: { shieldMs: AD_SHIELD_MS }, shieldLeft: AD_SHIELD_DAILY_MAX - me.adShieldCount, raid: raidInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/ad-task {playerId} ----
+     * Thưởng nhiệm vụ AdsGram (1.6.26): client nhúng web component
+     * <adsgram-task> (block task-62716) ở tab Nhiệm vụ; khi người chơi làm
+     * xong nhiệm vụ và bấm Nhận, component bắn sự kiện 'reward' thì client
+     * gọi endpoint này. Server cấp AD_TASK_REWARD_GEMS KC/lượt, trần
+     * AD_TASK_DAILY_MAX lượt/ngày VN — cùng mô hình tin cậy như /api/ad-gems
+     * (client báo hoàn thành, server đếm + khóa trần). */
+    if (req.method === 'POST' && url.pathname === '/api/ad-task') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('adtask:' + playerId, 10, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const me = getOrCreatePlayer(playerId, now);
+      adDailyOf(me, now);
+      if (me.adTaskCount >= AD_TASK_DAILY_MAX) {
+        return sendJson(res, 429, { error: `Hôm nay bạn đã nhận đủ ${AD_TASK_DAILY_MAX} nhiệm vụ quảng cáo rồi — mai quay lại nhé`, taskLeft: 0 });
+      }
+      me.gems += AD_TASK_REWARD_GEMS;
+      me.adTaskCount++;
+      me._clientGems = me.gems; // client nhận số dư mới trong đáp, gộp delta giữ khoản cộng này
+      me._lastSync = now; me.lastSeen = now;
+      await persist();
+      return sendJson(res, 200, { save: me, reward: { gems: AD_TASK_REWARD_GEMS }, taskLeft: AD_TASK_DAILY_MAX - me.adTaskCount });
     }
 
     /* ---- POST /api/ad-offline {playerId} ----
