@@ -375,9 +375,19 @@ const GARDEN_SEEDS = [
 ];
 function gardenSeedOf(id) { return GARDEN_SEEDS.find((s) => s.id === id) || null; }
 function gardenLevelMult(level) { return 1 + 0.5 * (level - 1); } // Lv1 ×1 → Lv5 ×3
+// CẤP RUỘNG TOÀN VƯỜN (chủ game chốt hướng B 2026-11-30): 1 cấp chung cho
+// cả vườn 1–10, nâng 1 lần là MỌI ô hưởng +30% sản lượng/cấp (cấp 10 =
+// ×3,7), nhân chồng với hệ số cấp ô. Giá nâng tăng mạnh để làm chỗ đốt
+// vàng dài hạn cho người chơi mạnh.
+const GARDEN_FIELD_MAX_LEVEL = 10;
+const GARDEN_FIELD_STEP = 0.3;
+const GARDEN_FIELD_COSTS = [100000, 300000, 800000, 2000000, 5000000, 12000000, 25000000, 50000000, 100000000]; // lên cấp 2..10
+function gardenFieldMult(fieldLevel) { return 1 + GARDEN_FIELD_STEP * (fieldLevel - 1); }
 function gardenStateOf(p) {
-  if (!p.garden || typeof p.garden !== 'object') p.garden = { unlocked: GARDEN_FREE_PLOTS, plots: [], week: { key: '', score: 0, at: 0 } };
+  if (!p.garden || typeof p.garden !== 'object') p.garden = { unlocked: GARDEN_FREE_PLOTS, plots: [], week: { key: '', score: 0, at: 0 }, fieldLevel: 1 };
   if (!p.garden.week || typeof p.garden.week !== 'object') p.garden.week = { key: '', score: 0, at: 0 };
+  if (!Number.isFinite(p.garden.fieldLevel)) p.garden.fieldLevel = 1;
+  p.garden.fieldLevel = Math.max(1, Math.min(GARDEN_FIELD_MAX_LEVEL, Math.floor(p.garden.fieldLevel)));
   if (!Number.isFinite(p.garden.unlocked)) p.garden.unlocked = GARDEN_FREE_PLOTS;
   p.garden.unlocked = Math.max(GARDEN_FREE_PLOTS, Math.min(GARDEN_MAX_PLOTS, Math.floor(p.garden.unlocked)));
   if (!Array.isArray(p.garden.plots)) p.garden.plots = [];
@@ -398,9 +408,9 @@ function gardenStateOf(p) {
   p.garden.plots = plots;
   return p.garden;
 }
-function gardenYieldGold(seed, gps, level) {
+function gardenYieldGold(seed, gps, level, fieldLevel = 1) {
   const base = seed.baseGold + Math.min(seed.gpsCap, Math.floor(gps * seed.gpsSecs));
-  return Math.floor(base * gardenLevelMult(level));
+  return Math.floor(base * gardenLevelMult(level) * gardenFieldMult(fieldLevel));
 }
 /* Thợ vườn tự thu + gieo lại cho các ô có auto: chạy lười khi người chơi
  * gọi API vườn. Mỗi ô: thu các vụ đã chín trong cửa sổ 6h tính từ vụ chín
@@ -421,7 +431,7 @@ function gardenAutoProcess(p, now) {
     const windowEnd = Math.min(now, readyAt + GARDEN_AUTO_WINDOW_MS);
     let guard = 0;
     while (readyAt <= windowEnd && guard++ < 100) {
-      const yGold = Math.floor(gardenYieldGold(seed, gps, pl.level) * GARDEN_AUTO_YIELD_MULT);
+      const yGold = Math.floor(gardenYieldGold(seed, gps, pl.level, g.fieldLevel) * GARDEN_AUTO_YIELD_MULT);
       const yGems = Math.floor(seed.gems * GARDEN_AUTO_YIELD_MULT);
       balance += yGold;
       gold += yGold;
@@ -453,6 +463,10 @@ function gardenInfoFor(p, now) {
     unlocked: g.unlocked,
     maxPlots: GARDEN_MAX_PLOTS,
     maxLevel: GARDEN_PLOT_MAX_LEVEL,
+    fieldLevel: g.fieldLevel,
+    fieldMult: gardenFieldMult(g.fieldLevel),
+    fieldMaxLevel: GARDEN_FIELD_MAX_LEVEL,
+    fieldUpgradeCost: g.fieldLevel < GARDEN_FIELD_MAX_LEVEL ? GARDEN_FIELD_COSTS[g.fieldLevel - 1] : null,
     keeperCost: GARDEN_KEEPER_COST,
     unlockCost: g.unlocked < GARDEN_MAX_PLOTS ? GARDEN_UNLOCK_COSTS[g.unlocked - GARDEN_FREE_PLOTS] : null,
     serverNow: now,
@@ -465,11 +479,11 @@ function gardenInfoFor(p, now) {
         level: pl.level,
         auto: pl.auto,
         upgradeCost: pl.level < GARDEN_PLOT_MAX_LEVEL ? GARDEN_UPGRADE_COSTS[pl.level - 1] : null,
-        yieldGold: seed ? gardenYieldGold(seed, gps, pl.level) : 0,
+        yieldGold: seed ? gardenYieldGold(seed, gps, pl.level, g.fieldLevel) : 0,
         yieldGems: seed ? seed.gems : 0,
       };
     }),
-    seeds: GARDEN_SEEDS.map((s) => ({ id: s.id, name: s.name, growMs: s.growMs, cost: s.cost, gems: s.gems, yieldGold: gardenYieldGold(s, gps, 1) })),
+    seeds: GARDEN_SEEDS.map((s) => ({ id: s.id, name: s.name, growMs: s.growMs, cost: s.cost, gems: s.gems, yieldGold: gardenYieldGold(s, gps, 1, g.fieldLevel) })),
   };
 }
 
@@ -2895,13 +2909,18 @@ const server = http.createServer(async (req, res) => {
       if (now < pl.plantedAt + seed.growMs) {
         return sendJson(res, 400, { error: 'Khoáng chưa chín — chờ thêm chút nữa nhé' });
       }
-      const rewardGold = gardenYieldGold(seed, totalGpsOf(me), pl.level);
+      const rewardGold = gardenYieldGold(seed, totalGpsOf(me), pl.level, g.fieldLevel);
       const rewardGems = seed.gems;
       me.gold += rewardGold;
       me.gems += rewardGems;
       gardenRaceAddScore(me, now, rewardGold); // điểm đua vườn tuần
-      pl.seedId = null;
-      pl.plantedAt = 0;
+      // QUAN TRỌNG: gardenRaceAddScore gọi gardenStateOf → mảng ô bị dựng
+      // lại thành object MỚI, nên `pl` ở trên đã thành object mồ côi — gán
+      // vào nó không đổi được state thật (đây là lỗi "thu hoạch cộng vàng
+      // vô hạn" của 1.6.31). Phải lấy lại ô từ state hiện hành rồi mới xóa.
+      const plNow = gardenStateOf(me).plots[plot];
+      plNow.seedId = null;
+      plNow.plantedAt = 0;
       me._clientGold = me.gold; me._clientGems = me.gems;
       me._lastSync = now; me.lastSeen = now;
       await persistNow();
@@ -2930,7 +2949,7 @@ const server = http.createServer(async (req, res) => {
         if (!pl.seedId) continue;
         const seed = gardenSeedOf(pl.seedId);
         if (now < pl.plantedAt + seed.growMs) continue;
-        rewardGold += gardenYieldGold(seed, gps, pl.level);
+        rewardGold += gardenYieldGold(seed, gps, pl.level, g.fieldLevel);
         rewardGems += seed.gems;
         count++;
         pl.seedId = null;
@@ -3033,6 +3052,36 @@ const server = http.createServer(async (req, res) => {
       me._lastSync = now; me.lastSeen = now;
       await persistNow();
       return sendJson(res, 200, { ok: true, cost, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
+    }
+
+    /* ---- POST /api/garden/field-upgrade {playerId} ----
+     * Nâng CẤP RUỘNG toàn vườn (+1 cấp, tối đa 10): mọi ô hưởng +30%
+     * sản lượng/cấp. Giá theo GARDEN_FIELD_COSTS, server giữ giá thật. */
+    if (req.method === 'POST' && url.pathname === '/api/garden/field-upgrade') {
+      const body = await readBody(req).catch(() => null);
+      const playerId = String((body && body.playerId) || '');
+      if (!playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('garden:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const me = getOrCreatePlayer(playerId, now);
+      const g = gardenStateOf(me);
+      if (g.fieldLevel >= GARDEN_FIELD_MAX_LEVEL) {
+        return sendJson(res, 400, { error: 'Ruộng đã đạt cấp tối đa' });
+      }
+      const cost = GARDEN_FIELD_COSTS[g.fieldLevel - 1];
+      if ((me.gold || 0) < cost) {
+        return sendJson(res, 400, { error: `Chưa đủ vàng để nâng cấp ruộng (cần ${cost.toLocaleString('vi-VN')} vàng)` });
+      }
+      me.gold -= cost;
+      g.fieldLevel += 1;
+      me._clientGold = me.gold; me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { ok: true, cost, fieldLevel: g.fieldLevel, gold: me.gold, gems: me.gems, garden: gardenInfoFor(me, now) });
     }
 
     /* ---- GET /api/garden/race?playerId= ----
