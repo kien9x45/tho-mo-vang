@@ -32,8 +32,8 @@ const WITHDRAW_WEEKLY_CAP_GOLD = 20000000; // trần rút mỗi người mỗi T
 const SESSION_SECONDS = 4 * 3600;   // phiên đào 4 giờ
 const OFFLINE_CAP_SECONDS = 6 * 3600; // trần offline 6 giờ (giảm từ 8 giờ — cân bằng lại 2026-11-24)
 const OFFLINE_RATE = 0.25;          // offline = 25% tốc độ thường
-const REFERRAL_REWARD = { gold: 25000, gems: 500 }; // quà NGAY cho người được mời khi ghi nhận ref (làm lại 2026-11-24: nặng KC vì KC không rút thành tiền được)
-const REFERRAL_INVITER_REWARD = { gold: 2000, gems: 50 }; // quà NGAY cho người mời khi bạn mới ghi nhận ref
+const REFERRAL_REWARD = { gold: 50000, gems: 1000 }; // quà NGAY cho người được mời khi ghi nhận ref (tăng gấp đôi 2026-11-30 theo chốt của chủ game để kéo người chơi; nặng KC vì KC không rút thành tiền được)
+const REFERRAL_INVITER_REWARD = { gold: 5000, gems: 100 }; // quà cho người mời, trả khi bạn mới tự đào đủ REF_INSTANT_EARNED
 const CHANNEL_ID = '@ThoMoVangOfficial'; // kênh Telegram chính thức (phát mã quà mỗi ngày)
 const CHANNEL_REWARD = { gold: 10000, gems: 200 }; // thưởng nhiệm vụ tham gia kênh — nhận 1 lần, server kiểm chứng thành viên thật qua Bot API (getChatMember; bot phải là admin của kênh)
 /* ---- Rương vàng quảng cáo (2026-11-25): thưởng theo TỐC ĐỘ ĐÀO THẬT phía
@@ -449,17 +449,17 @@ const REF_INSTANT_EARNED = 10000; // thưởng NGAY cho người mời chỉ tr�
 // 3 mốc thưởng cho người mời theo tổng đào tích lũy của TỪNG người được mời
 // (làm lại 2026-11-24, thay mốc đơn 100.000 cũ): trả dần khi bạn càng chăm.
 const REFERRAL_TIERS = [
-  { earned: 100000, gold: 15000, gems: 250 },
-  { earned: 500000, gold: 30000, gems: 500 },
-  { earned: 2000000, gold: 60000, gems: 1000 },
+  { earned: 100000, gold: 30000, gems: 500 },
+  { earned: 500000, gold: 60000, gems: 1000 },
+  { earned: 2000000, gold: 120000, gems: 2000 },
 ];
 // Mốc theo SỐ BẠN CHĂM (bạn đã đào tích lũy >= 100.000) — server tự trả và ghi
 // vào milestonesPaid của người mời, chống farm nick rác (nick không chơi = 0 thưởng).
 const REF_ACTIVE_MILESTONES = [
-  { count: 1, gold: 10000, gems: 200 },
-  { count: 3, gold: 40000, gems: 600 },
-  { count: 5, gold: 100000, gems: 1200 },
-  { count: 10, gold: 250000, gems: 3000 },
+  { count: 1, gold: 20000, gems: 400 },
+  { count: 3, gold: 80000, gems: 1200 },
+  { count: 5, gold: 200000, gems: 2400 },
+  { count: 10, gold: 500000, gems: 6000 },
 ];
 const BANKS = ['MB Bank', 'Vietcombank', 'Techcombank', 'ACB', 'BIDV', 'MoMo'];
 
@@ -955,7 +955,7 @@ function payRefActiveMilestonesIfDue(inviter) {
   }
   return changed;
 }
-// Trả thưởng NGAY cho người giới thiệu (+2.000 vàng/+50 KC) — TỪ 2026-11-28
+// Trả thưởng NGAY cho người giới thiệu (+5.000 vàng/+100 KC) — TỪ 2026-11-28
 // chỉ trả khi người được mời tự đào đủ REF_INSTANT_EARNED, chống farm bằng
 // nick phụ ghi nhận ref hàng loạt. Cờ refInstantPaid PHẢI là false tường
 // minh (handler ghi nhận ref mới đặt) — bản ghi cũ không có cờ này
@@ -1686,7 +1686,7 @@ const server = http.createServer(async (req, res) => {
      * - Ghi nhận: mã phải tồn tại; không tự giới thiệu mình; mỗi người chỉ có 1 người
      *   giới thiệu; chỉ ghi nhận khi tài khoản còn "mới" (tổng đào tích lũy < 100.000).
      * - Ngay khi ghi nhận: người được mời +25.000 vàng/+500 KC. Người mời
-     *   +2.000/+50 KC — TỪ 2026-11-28 trả MUỘN khi bạn mới tự đào đủ
+     *   +5.000/+100 KC — TỪ 2026-11-28 trả MUỘN khi bạn mới tự đào đủ
      *   REF_INSTANT_EARNED (10.000) qua payRefInstantIfDue, chống farm
      *   nick phụ ghi nhận ref hàng loạt chỉ để hốt KC của người mời.
      * - Người mời nhận thêm 3 tier leo thang theo tổng đào của người được mời
@@ -1716,7 +1716,7 @@ const server = http.createServer(async (req, res) => {
       me.refTiersPaid = 0;
       me.gold += REFERRAL_REWARD.gold;
       me.gems += REFERRAL_REWARD.gems;
-      me.refInstantPaid = false; // người mời nhận +2.000/+50 khi bạn này đào đủ REF_INSTANT_EARNED (payRefInstantIfDue)
+      me.refInstantPaid = false; // người mời nhận +5.000/+100 khi bạn này đào đủ REF_INSTANT_EARNED (payRefInstantIfDue)
       payRefInstantIfDue(me); // bạn mới nào đã đào sẵn >= 10.000 trước khi ghi nhận thì trả ngay
       inviter.friendsCount = friendsCountOf(inviter.playerId);
       // KHÔNG đụng _clientGold/_clientGems của người mời: client của họ chưa biết
