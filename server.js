@@ -79,6 +79,8 @@ function playerLevelOf(totalEarned) {
 const RAID_DAILY_MAX = 15;             // lượt tấn công miễn phí mỗi ngày (theo ngày giờ VN) — 5 -> 10 -> 15 (Kien chốt 15 ngày 2026-11-26 sau sự cố nút vé khuất)
 const RAID_SHIELD_MS = 4 * 3600e3;     // khiên 4 giờ sau khi bị cướp thành công
 const RAID_MIN_TARGET_GOLD = 50000;    // đối thủ phải có ít nhất chừng này vàng mới bị nhắm
+const RAID_TARGET_GOLD_TIER2 = 20000;  // bậc nới lỏng 2 khi hồ cạn: hạ sàn vàng của đối thủ
+const RAID_TARGET_GOLD_TIER3 = 5000;   // bậc nới lỏng cuối: sàn tối thiểu để đòn cướp còn có vàng mà lấy (attack chặn < 1.000)
 const RAID_MIN_TARGET_EARNED = 100000; // tân thủ (tổng đào < 100.000) được miễn đột kích
 const RAID_STEAL_PCT = 0.05;           // cướp tối đa 5% số dư đối thủ
 const RAID_STEAL_CAP = 2000000;        // trần vàng cướp được trong 1 lượt
@@ -2491,14 +2493,31 @@ const server = http.createServer(async (req, res) => {
       }
       const myEarned = me.totalEarned || 0;
       const attackedRecently = new Set(myRaid.log.filter((e) => e.kind === 'attack' && e.otherId && now - e.t < RAID_PAIR_COOLDOWN_MS).map((e) => e.otherId));
-      const eligible = (p) => p && p.playerId !== playerId
+      /* Tìm đối thủ theo BẬC nới lỏng dần (sửa lỗi "không tìm được đối thủ"
+       * 2026-12-01): game ít người chơi, hồ đạt chuẩn cũ (≥50k vàng + ngoài
+       * khiên + chưa bị mình đánh 24h) rất hay cạn hẳn. Các bảo vệ CỨNG
+       * không bao giờ nới: không đánh chính mình, tân thủ < 100k tổng đào
+       * miễn nhiễm, và KHIÊN luôn chặn (người ta đã trả KC/ads lấy khiên).
+       * Bậc 1: chuẩn cũ + dải sức mạnh 0,2×–5×. Bậc 2: chuẩn cũ, bỏ dải.
+       * Bậc 3: hạ sàn vàng xuống 20k. Bậc 4: sàn 5k + bỏ cooldown cặp
+       * (nạn nhân vẫn nhận khiên 4h sau trận nên không bị farm liên tục). */
+      const baseOk = (p) => p && p.playerId !== playerId
         && (p.totalEarned || 0) >= RAID_MIN_TARGET_EARNED
-        && (p.gold || 0) >= RAID_MIN_TARGET_GOLD
-        && !(p.raid && (p.raid.shieldUntil || 0) > now)
-        && !attackedRecently.has(p.playerId);
-      let candidates = Object.values(data.players).filter((p) => eligible(p)
-        && (p.totalEarned || 0) >= myEarned * 0.2 && (p.totalEarned || 0) <= Math.max(myEarned * 5, 500000));
-      if (candidates.length === 0) candidates = Object.values(data.players).filter(eligible);
+        && !(p.raid && (p.raid.shieldUntil || 0) > now);
+      const scoutTiers = [
+        { gold: RAID_MIN_TARGET_GOLD, cooldown: true, band: true },
+        { gold: RAID_MIN_TARGET_GOLD, cooldown: true, band: false },
+        { gold: RAID_TARGET_GOLD_TIER2, cooldown: true, band: false },
+        { gold: RAID_TARGET_GOLD_TIER3, cooldown: false, band: false },
+      ];
+      let candidates = [];
+      for (const t of scoutTiers) {
+        candidates = Object.values(data.players).filter((p) => baseOk(p)
+          && (p.gold || 0) >= t.gold
+          && (!t.cooldown || !attackedRecently.has(p.playerId))
+          && (!t.band || ((p.totalEarned || 0) >= myEarned * 0.2 && (p.totalEarned || 0) <= Math.max(myEarned * 5, 500000))));
+        if (candidates.length > 0) break;
+      }
       if (candidates.length === 0) {
         myRaid.pending = null;
         await persist();
