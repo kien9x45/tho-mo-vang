@@ -84,6 +84,10 @@ const RAID_TARGET_GOLD_TIER3 = 5000;   // bậc nới lỏng cuối: sàn tối 
 const RAID_MIN_TARGET_EARNED = 100000; // tân thủ (tổng đào < 100.000) được miễn đột kích
 const RAID_STEAL_PCT = 0.05;           // cướp tối đa 5% số dư đối thủ
 const RAID_STEAL_CAP = 2000000;        // trần vàng cướp được trong 1 lượt
+const RAID_NPC_ID = 'npc_mo_vo_chu';   // id đặc biệt trong pending: mỏ NPC dự phòng khi hồ người thật cạn
+const RAID_NPC_STEAL_SECS = 120;       // thắng NPC nhận vàng = gps của mình x 120 giây
+const RAID_NPC_STEAL_MIN = 2000;       // sàn như ô vàng nhỏ của vòng quay đảo
+const RAID_NPC_STEAL_CAP = 50000;      // trần ngang rương ads (bản 1.6.24)
 const RAID_PAIR_COOLDOWN_MS = 24 * 3600e3; // không tấn công lại cùng 1 người trong 24h; cũng là hạn phản công
 function vnDateOf(now) { return new Date(now + 7 * 3600e3).toISOString().slice(0, 10); }
 /* Bộ đếm ads theo NGÀY VN (rương vàng + KC miễn phí): tự reset khi sang
@@ -175,6 +179,23 @@ function resolveRaid(attacker, target, tapsRaw) {
     steal = Math.floor(Math.min(RAID_STEAL_PCT * (target.gold || 0), 0.02 * (attacker.totalEarned || 0) + 50000, RAID_STEAL_CAP));
     steal = Math.max(0, Math.min(steal, Math.floor(target.gold || 0)));
   }
+  return { win, steal, prob };
+}
+function npcStealOf(gps) {
+  return Math.floor(Math.min(RAID_NPC_STEAL_CAP, Math.max(RAID_NPC_STEAL_MIN, (gps || 0) * RAID_NPC_STEAL_SECS)));
+}
+// Trận với mỏ NPC dự phòng: cùng công thức điểm/xác suất như resolveRaid, đối
+// thủ là mỏ ảo có gps lưu sẵn trong pending lúc scout (x0,7–1,3 gps của người
+// tấn công), lính gác tap = 1. Thắng nhận vàng HỆ THỐNG theo gps của mình —
+// không người chơi nào bị trừ vàng.
+function resolveNpcRaid(attacker, npcGps, tapsRaw) {
+  const taps = Math.max(0, Math.min(100, Math.floor(Number(tapsRaw) || 0)));
+  const ap = raidPowerOf(attacker);
+  const atkScore = ap.gps * 10 + taps * ap.tap;
+  const defScore = (npcGps || 2) * 10 * 1.15 + 20;
+  const prob = Math.min(0.9, Math.max(0.15, atkScore / Math.max(1, atkScore + defScore)));
+  const win = Math.random() < prob;
+  const steal = win ? npcStealOf(ap.gps) : 0;
   return { win, steal, prob };
 }
 /* ---------------- ĐẢO VÀNG + VÒNG QUAY (mini game kiểu Pirate Kings) ----------------
@@ -2519,9 +2540,28 @@ const server = http.createServer(async (req, res) => {
         if (candidates.length > 0) break;
       }
       if (candidates.length === 0) {
-        myRaid.pending = null;
+        /* Hồ người thật cạn -> mỏ NPC dự phòng (Kien chốt 01/12, sau khi số
+         * liệu live cho thấy 49/52 người đủ điều kiện đang bật khiên và 3
+         * người còn lại đều giữ <5k vàng): nút đột kích không bao giờ "chết",
+         * vẫn tốn lượt ngày, thắng nhận vàng hệ thống trần 50k. Chỉ vào đây
+         * khi cả 4 bậc đều rỗng — có đối thủ thật là luôn ưu tiên người thật. */
+        const myGps = raidPowerOf(me).gps;
+        const npcGps = Math.max(2, myGps * (0.7 + Math.random() * 0.6));
+        myRaid.pending = { targetId: RAID_NPC_ID, npcGps, expires: now + 90000 };
         await persist();
-        return sendJson(res, 200, { opponent: null, ...raidInfoFor(me, now) });
+        const npcEarned = Math.floor(npcGps * 36000);
+        return sendJson(res, 200, {
+          opponent: {
+            name: 'Mỏ vô chủ',
+            npc: true,
+            level: playerLevelOf(npcEarned),
+            totalEarned: npcEarned,
+            goldBand: Math.floor(npcStealOf(myGps) / 100) * 100,
+            power: Math.round(npcGps * 10 * 1.15 + 20),
+          },
+          myPower: Math.round(myGps * 10),
+          ...raidInfoFor(me, now),
+        });
       }
       const target = candidates[Math.floor(Math.random() * candidates.length)];
       myRaid.pending = { targetId: target.playerId, expires: now + 90000 };
@@ -2561,6 +2601,20 @@ const server = http.createServer(async (req, res) => {
       }
       const target = data.players[pending.targetId];
       myRaid.pending = null;
+      if (pending.targetId === RAID_NPC_ID) {
+        // Đánh mỏ NPC dự phòng: không nạn nhân, không khiên, không phản công.
+        myRaid.used += 1;
+        const { win, steal } = resolveNpcRaid(me, pending.npcGps, body.taps);
+        myRaid.stats.atk += 1;
+        if (win) {
+          myRaid.stats.atkWin += 1; myRaid.stats.stolen += steal;
+          me.gold += steal; me._clientGold = me.gold;
+        }
+        const entryId = now.toString(36) + Math.random().toString(36).slice(2, 7);
+        raidLogPush(me, { id: entryId + 'a', t: now, kind: 'attack', win, gold: steal, name: 'Mỏ vô chủ', otherId: RAID_NPC_ID });
+        await persist();
+        return sendJson(res, 200, { win, steal, gold: me.gold, opponentName: 'Mỏ vô chủ', npc: true, ...raidInfoFor(me, now) });
+      }
       if (!target) { await persist(); return sendJson(res, 400, { error: 'Đối thủ không còn tồn tại' }); }
       const tRaid = raidStateOf(target, now);
       if ((tRaid.shieldUntil || 0) > now) {
