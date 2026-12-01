@@ -416,10 +416,10 @@ const GARDEN_KEEPER_COST = 50000; // thuê thợ vườn cho 1 ô (một lần, 
 const GARDEN_AUTO_YIELD_MULT = 0.5; // thợ vườn thu hộ: nhận 50% sản lượng
 const GARDEN_AUTO_WINDOW_MS = 6 * 3600e3; // mỗi lần vào vườn, thợ vườn chỉ dọn tối đa 6h tích lũy
 const GARDEN_SEEDS = [
-  { id: 'dong', name: 'Hạt Đồng', growMs: 15 * 60e3, cost: 1000, baseGold: 2500, gpsSecs: 60, gpsCap: 30000, gems: 0 },
-  { id: 'bac', name: 'Hạt Bạc', growMs: 3600e3, cost: 5000, baseGold: 12000, gpsSecs: 240, gpsCap: 120000, gems: 0 },
-  { id: 'vang', name: 'Hạt Vàng', growMs: 6 * 3600e3, cost: 30000, baseGold: 70000, gpsSecs: 1200, gpsCap: 600000, gems: 0 },
-  { id: 'kimcuong', name: 'Hạt Kim Cương', growMs: 24 * 3600e3, cost: 150000, baseGold: 350000, gpsSecs: 4000, gpsCap: 1500000, gems: 80 },
+  { id: 'dong', name: 'Hạt Đồng', growMs: 15 * 60e3, cost: 1000, baseGold: 1000, gpsSecs: 60, gpsCap: 12000, gems: 0 },
+  { id: 'bac', name: 'Hạt Bạc', growMs: 3600e3, cost: 5000, baseGold: 5000, gpsSecs: 240, gpsCap: 48000, gems: 0 },
+  { id: 'vang', name: 'Hạt Vàng', growMs: 6 * 3600e3, cost: 30000, baseGold: 28000, gpsSecs: 1200, gpsCap: 240000, gems: 0 },
+  { id: 'kimcuong', name: 'Hạt Kim Cương', growMs: 24 * 3600e3, cost: 150000, baseGold: 140000, gpsSecs: 4000, gpsCap: 600000, gems: 80 },
 ];
 function gardenSeedOf(id) { return GARDEN_SEEDS.find((s) => s.id === id) || null; }
 function gardenLevelMult(level) { return 1 + 0.5 * (level - 1); } // Lv1 ×1 → Lv5 ×3
