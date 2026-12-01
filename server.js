@@ -198,6 +198,87 @@ function resolveNpcRaid(attacker, npcGps, tapsRaw) {
   const steal = win ? npcStealOf(ap.gps) : 0;
   return { win, steal, prob };
 }
+/* ---------------- BOT NGƯỜI CHƠI GIẢ (Kien chốt 2026-12-01) ----------------
+ * 10 tài khoản bot là PLAYER RECORD THẬT trong data.players (cờ bot: true,
+ * chỉ server thấy): server tự "nuôi" bằng tick 10 phút — cộng vàng + tổng
+ * đào theo gps thật của đội thợ x hệ số hoạt động (như người chơi bán thời
+ * gian), chặn bởi trần vàng/trần tổng đào riêng từng con để bot mãi ở nhóm
+ * giữa BXH, không bao giờ giành top của người thật. Mục đích: hồ đột kích
+ * luôn có đối thủ (thay cảnh hồ cạn vì người thật bật khiên hết) + BXH
+ * trông đông vui. Bot KHÔNG tự làm gì khác: không gieo vườn/xây đảo (không
+ * vào bảng đua tuần), không rút tiền, không nhập mã, không ref. Bị đột kích
+ * thì chịu luật chung như người thật (mất vàng, khiên nạn nhân 4h), vàng
+ * đào lại dần qua tick. Người thắng bot lấy vàng từ số dư bot — bị chặn
+ * bởi công thức cướp + 15 lượt/ngày sẵn có, như Mỏ Vô Chủ nhưng "có hồn". */
+const BOT_TICK_MS = Math.max(1000, Math.floor(Number(process.env.TMV_BOT_TICK_MS) || 10 * 60e3));
+const BOT_TICK_MAX_CATCHUP_SEC = 6 * 3600; // sau thời gian server tắt dài, tick chỉ bù tối đa 6h (như trần offline)
+const BOTS = [
+  { id: 'bot_hungdv',     name: 'Hùng Đào Vàng',      minerLevel: 10, miners: { may_khoan: 3 },                          gold0: 200000,  earned0: 300000,  goldCap: 500000,  earnedCap: 6000000,  activity: 0.30, clickLevel: 40 },
+  { id: 'bot_tuananh98',  name: 'Tuấn Anh 98',        minerLevel: 10, miners: { may_xuc: 1, doi_dao: 1 },                gold0: 350000,  earned0: 650000,  goldCap: 800000,  earnedCap: 10000000, activity: 0.28, clickLevel: 60 },
+  { id: 'bot_bena',       name: 'Bé Na Đào Mỏ',       minerLevel: 20, miners: { may_xuc: 1, may_khoan: 2, doi_dao: 4 }, gold0: 500000,  earned0: 1200000, goldCap: 1100000, earnedCap: 16000000, activity: 0.32, clickLevel: 90 },
+  { id: 'bot_anhbay',     name: 'Anh Bảy Thợ Mỏ',     minerLevel: 20, miners: { may_xuc: 2, may_khoan: 1 },              gold0: 700000,  earned0: 2100000, goldCap: 1500000, earnedCap: 22000000, activity: 0.26, clickLevel: 110 },
+  { id: 'bot_khanhly',    name: 'Khánh Ly',           minerLevel: 30, miners: { may_xuc: 2, may_khoan: 4, doi_dao: 3 }, gold0: 900000,  earned0: 3600000, goldCap: 1900000, earnedCap: 30000000, activity: 0.30, clickLevel: 150 },
+  { id: 'bot_ducanh',     name: 'Đức Anh Pro',        minerLevel: 30, miners: { gian_khoan: 1, may_khoan: 1 },           gold0: 1200000, earned0: 5200000, goldCap: 2400000, earnedCap: 38000000, activity: 0.24, clickLevel: 180 },
+  { id: 'bot_huyenthoai', name: 'Thợ Mỏ Huyền Thoại', minerLevel: 40, miners: { gian_khoan: 1, may_xuc: 1, may_khoan: 1 }, gold0: 1500000, earned0: 8500000, goldCap: 3000000, earnedCap: 48000000, activity: 0.27, clickLevel: 220 },
+  { id: 'bot_vanteo',     name: 'Văn Tèo 2005',       minerLevel: 40, miners: { gian_khoan: 1, may_xuc: 2, may_khoan: 3 }, gold0: 1800000, earned0: 12000000, goldCap: 3400000, earnedCap: 55000000, activity: 0.22, clickLevel: 260 },
+  { id: 'bot_ngocanh',    name: 'Ngọc Ánh Đào Vàng',  minerLevel: 50, miners: { gian_khoan: 2, may_xuc: 1 },              gold0: 2200000, earned0: 18000000, goldCap: 4000000, earnedCap: 62000000, activity: 0.25, clickLevel: 320 },
+  { id: 'bot_chienthan',  name: 'Chiến Thần Đào Mỏ',  minerLevel: 50, miners: { gian_khoan: 2, may_xuc: 3, may_khoan: 3 }, gold0: 3000000, earned0: 25000000, goldCap: 5000000, earnedCap: 70000000, activity: 0.20, clickLevel: 380 },
+];
+function seedBots(now) {
+  let changed = false;
+  for (const def of BOTS) {
+    const existing = data.players[def.id];
+    if (existing) {
+      // Bản ghi đã có (từ lần boot trước): chỉ vá cờ/cấu hình nếu thiếu,
+      // KHÔNG reset số dư — bot bị cướp bao nhiêu thì đang có bấy nhiêu.
+      if (!existing.bot) { existing.bot = true; changed = true; }
+      if (!existing.botCfg) {
+        existing.botCfg = { activity: def.activity, goldCap: def.goldCap, earnedCap: def.earnedCap };
+        existing.botTickAt = now;
+        changed = true;
+      }
+      continue;
+    }
+    const p = newSave(def.id, now);
+    p.displayName = def.name;
+    p.gold = def.gold0;
+    p._clientGold = def.gold0;
+    p.gems = 0;
+    p._clientGems = 0;
+    p.totalEarned = def.earned0;
+    p.minerLevel = def.minerLevel;
+    p.miners = { ...def.miners };
+    p.tasks = { date: null, progress: { __tmv: JSON.stringify({ clickLevel: def.clickLevel }) }, claimed: [] };
+    p.bot = true;
+    p.botCfg = { activity: def.activity, goldCap: def.goldCap, earnedCap: def.earnedCap };
+    p.botTickAt = now;
+    p.lastSeen = now;
+    data.players[def.id] = p;
+    changed = true;
+  }
+  return changed;
+}
+function botTick(now) {
+  let changed = false;
+  for (const def of BOTS) {
+    const p = data.players[def.id];
+    if (!p || !p.bot) continue;
+    const cfg = p.botCfg || def;
+    const last = Number(p.botTickAt) || now;
+    const elapsedSec = Math.min(Math.max(0, (now - last) / 1000), BOT_TICK_MAX_CATCHUP_SEC);
+    p.botTickAt = now;
+    p.lastSeen = now;
+    if (elapsedSec <= 0) continue;
+    const gain = Math.floor(gpsOf(p) * elapsedSec * (cfg.activity || 0.25) * (0.8 + Math.random() * 0.4));
+    if (gain > 0) {
+      p.gold = Math.min(cfg.goldCap, (p.gold || 0) + gain);
+      p.totalEarned = Math.min(cfg.earnedCap, (p.totalEarned || 0) + gain);
+      p._clientGold = p.gold;
+      changed = true;
+    }
+  }
+  if (changed) persist();
+}
 /* ---------------- ĐẢO VÀNG + VÒNG QUAY (mini game kiểu Pirate Kings) ----------------
  * Vòng quay do SERVER tung (client chỉ chạy hoạt ảnh theo ô server trả),
  * lượt quay giới hạn theo ngày; vàng thưởng theo gps thật + trần như rương
@@ -1418,6 +1499,11 @@ const server = http.createServer(async (req, res) => {
       }
       if (rateLimited('save:' + String(playerId), 90, 30000)) {
         return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      // Tài khoản bot của hệ thống: không cho ghi đè qua đường save của client.
+      const existingRec = data.players[String(playerId)];
+      if (existingRec && existingRec.bot) {
+        return sendJson(res, 403, { error: 'Tài khoản hệ thống' });
       }
       const save = getOrCreatePlayer(String(playerId), now);
       // Tên hiển thị cho bảng xếp hạng: client gửi kèm tên Telegram của
@@ -3476,7 +3562,10 @@ const server = http.createServer(async (req, res) => {
 });
 
 initStorage()
-  .then(() => {
+  .then(async () => {
+    // Bot người chơi giả: gieo 10 tài khoản lúc boot (nếu chưa có) + tick nuôi.
+    if (seedBots(Date.now())) await persistNow();
+    setInterval(() => { try { botTick(Date.now()); } catch (e) { console.error('bot tick failed:', e && e.message ? e.message : e); } }, BOT_TICK_MS);
     server.listen(PORT, () => {
       console.log('Thợ Mỏ Vàng đang chạy tại http://localhost:' + PORT);
       registerTelegramWebhook();
