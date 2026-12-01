@@ -292,14 +292,39 @@ function framesOwnedOf(p) {
 // Trưng bày công khai cho bảng xếp hạng: khung + nhân vật người chơi ĐANG
 // ĐEO (lưu ở extras __tmv). Khung chỉ lộ khi người đó thật sự sở hữu (đã
 // mua hoặc đủ cấp mở khóa) — client khai khống frameId cũng không hiện.
+/* Name tag (bảng tên) 10 cấp: mua đứt bằng KC ở Cửa Hàng — KHÔNG mở theo
+ * cấp độ (Kien chốt 2026-12-01). Cấp 1 'go' miễn phí, ai cũng có sẵn.
+ * Danh sách ĐÃ MUA lưu ở p.nametagsOwned; tag đang đeo (nametagId) là thẩm
+ * mỹ phía client (extras __tmv) — server chỉ quản quyền sở hữu, giống khung. */
+const NAMETAGS = {
+  go: { price: 0 },             // Gỗ — mặc định
+  dong: { price: 300 },         // Đồng
+  sat: { price: 600 },          // Sắt
+  bac: { price: 1000 },         // Bạc
+  vang: { price: 1800 },        // Vàng
+  ngoc: { price: 3000 },        // Ngọc
+  neon: { price: 5000 },        // Neon
+  cauvong: { price: 8000 },     // Cầu Vồng
+  hackim: { price: 13000 },     // Hắc Kim
+  thanthoai: { price: 20000 },  // Thần Thoại
+};
+function nametagsOwnedOf(p) {
+  const owned = new Set(Array.isArray(p.nametagsOwned) ? p.nametagsOwned : []);
+  owned.add('go');
+  return [...owned].filter((id) => NAMETAGS[id]);
+}
 function publicShowcaseOf(p) {
   const extras = extrasOf(p.tasks);
   let frame = null;
   if (extras && typeof extras.frameId === 'string' && FRAMES[extras.frameId] && framesOwnedOf(p).includes(extras.frameId)) {
     frame = extras.frameId;
   }
+  let nametag = null;
+  if (extras && typeof extras.nametagId === 'string' && NAMETAGS[extras.nametagId] && nametagsOwnedOf(p).includes(extras.nametagId)) {
+    nametag = extras.nametagId;
+  }
   const avatar = extras && typeof extras.avatarId === 'string' && /^[a-z0-9-]{1,20}$/.test(extras.avatarId) ? extras.avatarId : null;
-  return { frame, avatar };
+  return { frame, avatar, nametag };
 }
 // Thứ tự ô trên vòng quay — client (App.tsx WHEEL_SEGMENTS) PHẢI giữ đúng thứ tự này.
 const WHEEL_SEGMENTS = [
@@ -1091,6 +1116,7 @@ function newSave(playerId, now) {
     inv: {},                  // Túi đồ chợ vật phẩm: { itemId: số lượng } — server là nguồn sự thật, client không khai được
     fund: { deposits: [] },   // Quỹ Đầu Tư: các khoản gửi vàng đang khóa [{id, tierId, amount, kc, item, startAt, matureAt}] — server là nguồn sự thật
     framesOwned: [],          // Khung đại diện ĐÃ MUA bằng KC (khung mở bằng cấp tính động, không lưu ở đây)
+    nametagsOwned: [],        // Name tag ĐÃ MUA bằng KC (cấp 1 'go' miễn phí, tính động trong nametagsOwnedOf)
     _burst: 15000,            // ngân sách chống gian lận còn lại (xem POST /api/save)
     _burstGems: 2000,         // ngân sách KC theo thời gian (vá 2026-11-24)
     friendsCount: 0,
@@ -2228,7 +2254,9 @@ const server = http.createServer(async (req, res) => {
         const gps = totalGpsOf(me);
         for (const [id, it] of Object.entries(MARKET_ITEMS)) if (it.goldSecs) goldPrices[id] = goldPriceOf(it, gps);
       }
-      return sendJson(res, 200, { prices, goldPrices, inv: me ? invOf(me) : {}, framePrices, framesOwned: me ? framesOwnedOf(me) : [] });
+      const nametagPrices = {};
+      for (const [id, t] of Object.entries(NAMETAGS)) nametagPrices[id] = t.price;
+      return sendJson(res, 200, { prices, goldPrices, inv: me ? invOf(me) : {}, framePrices, framesOwned: me ? framesOwnedOf(me) : [], nametagPrices, nametagsOwned: me ? nametagsOwnedOf(me) : ['go'] });
     }
 
     /* ---- POST /api/market/buy {playerId, itemId} ----
@@ -2304,6 +2332,39 @@ const server = http.createServer(async (req, res) => {
       me._lastSync = now; me.lastSeen = now;
       await persist();
       return sendJson(res, 200, { save: me, frameId, framesOwned: framesOwnedOf(me) });
+    }
+
+    /* ---- POST /api/market/buy-nametag {playerId, tagId} ----
+     * Mua đứt name tag bằng KC (hệ thống 10 cấp, Kien chốt 2026-12-01).
+     * Cấp 1 'go' miễn phí nên luôn thuộc sở hữu — mua trùng bị chặn. Đường
+     * tiền: trừ KC rồi persistNow ngay như các đường tiền khác. */
+    if (req.method === 'POST' && url.pathname === '/api/market/buy-nametag') {
+      const body = await readBody(req);
+      if (!body.playerId) return sendJson(res, 400, { error: 'Thiếu playerId' });
+      const playerId = String(body.playerId);
+      if (!requestAuthorizedFor(req, playerId)) {
+        return sendJson(res, 401, { error: 'Không xác thực được người chơi Telegram — hãy mở lại game trong Telegram' });
+      }
+      if (rateLimited('market:' + playerId, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Thao tác quá nhanh, thử lại sau ít giây' });
+      }
+      const tagId = String(body.tagId || '');
+      const tag = NAMETAGS[tagId];
+      if (!tag) return sendJson(res, 400, { error: 'Name tag không tồn tại' });
+      const me = getOrCreatePlayer(playerId, now);
+      if (nametagsOwnedOf(me).includes(tagId)) {
+        return sendJson(res, 400, { error: 'Bạn đã có name tag này rồi' });
+      }
+      if ((me.gems || 0) < tag.price) {
+        return sendJson(res, 400, { error: `Không đủ kim cương — name tag này giá ${tag.price} KC, bạn đang có ${Math.floor(me.gems || 0)} KC` });
+      }
+      me.gems -= tag.price;
+      if (!Array.isArray(me.nametagsOwned)) me.nametagsOwned = [];
+      me.nametagsOwned.push(tagId);
+      me._clientGems = me.gems;
+      me._lastSync = now; me.lastSeen = now;
+      await persistNow();
+      return sendJson(res, 200, { save: me, tagId, nametagsOwned: nametagsOwnedOf(me) });
     }
 
     /* ---- POST /api/market/use {playerId, itemId} ----
